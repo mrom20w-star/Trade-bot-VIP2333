@@ -78,7 +78,7 @@ export function TopBar({
           onClick={onOpenDeposit}
           aria-label="إضافة رصيد"
           title="إضافة رصيد"
-          className="w-[50px] h-[34px] rounded-[15px] bg-[#0d7eff] hover:bg-[#006be6] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer shrink-0"
+          className="w-[50px] h-[34px] rounded-[15px] bg-[#ff6d00] hover:bg-[#e66200] active:scale-95 text-white flex items-center justify-center transition-all cursor-pointer shrink-0"
         >
           <Plus className="w-5 h-5 stroke-[2.5]" />
         </button>

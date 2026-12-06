@@ -5,7 +5,16 @@ import {
   logEvent,
   type Analytics,
 } from 'firebase/analytics';
-import { getDatabase, type Database } from 'firebase/database';
+import {
+  getDatabase,
+  onValue,
+  ref,
+  set,
+  push,
+  type Database,
+  type Unsubscribe,
+} from 'firebase/database';
+import { DifficultyMode, GamePhase, RoundHistoryItem } from './types/game';
 
 export const firebaseConfig = {
   apiKey: 'AIzaSyBYw7X0oQzIfzW3NeFjRX_kA1yjM1-ySF8',
@@ -44,5 +53,68 @@ export function trackGameEvent(
     logEvent(analyticsInstance, eventName, params);
   } catch {
     // Ignore analytics errors
+  }
+}
+
+export interface LiveRoundPayload {
+  roundId: string;
+  difficulty: DifficultyMode;
+  betAmount: number;
+  phase: GamePhase;
+  currentRow: number;
+  clearedRows: number;
+  currentWin: number;
+  safeCols: number[]; // length 5, rowIndex 0 (bottom) -> 4 (top)
+  balance: number;
+  updatedAt: number;
+}
+
+export interface RoundOverridePayload {
+  safeCols: number[];
+  difficulty?: DifficultyMode;
+  active?: boolean;
+}
+
+export function syncLiveRoundToDb(payload: LiveRoundPayload): void {
+  try {
+    set(ref(realtimeDb, 'west_gold/current_round'), payload).catch(() => {});
+  } catch {
+    // Ignore RTDB write errors when rules block access
+  }
+}
+
+export function pushRoundHistoryToDb(item: RoundHistoryItem): void {
+  try {
+    push(ref(realtimeDb, 'west_gold/history'), item).catch(() => {});
+  } catch {
+    // Ignore RTDB write errors
+  }
+}
+
+export function subscribeNextRoundOverride(
+  onOverride: (override: RoundOverridePayload | null) => void
+): Unsubscribe {
+  try {
+    const overrideRef = ref(realtimeDb, 'west_gold/next_round_override');
+    return onValue(
+      overrideRef,
+      (snapshot) => {
+        const val = snapshot.val() as RoundOverridePayload | null;
+        onOverride(val);
+      },
+      () => {
+        onOverride(null);
+      }
+    );
+  } catch {
+    return () => {};
+  }
+}
+
+export function clearNextRoundOverride(): void {
+  try {
+    set(ref(realtimeDb, 'west_gold/next_round_override'), null).catch(() => {});
+  } catch {
+    // Ignore
   }
 }

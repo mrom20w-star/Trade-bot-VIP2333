@@ -14,7 +14,14 @@ import {
 } from './types/game';
 import { getRowMultipliers } from './utils/multipliers';
 import { soundEngine } from './utils/sound';
-import { trackGameEvent } from './firebase';
+import {
+  clearNextRoundOverride,
+  pushRoundHistoryToDb,
+  subscribeNextRoundOverride,
+  syncLiveRoundToDb,
+  trackGameEvent,
+  type RoundOverridePayload,
+} from './firebase';
 
 import canyonBgImg from './assets/images/western_canyon_bg_1796510267219.jpg';
 import parchmentBgImg from './assets/images/western_parchment_bg_1796510268122.jpg';
@@ -26,12 +33,19 @@ const DEFAULT_BALANCE = 143217.98;
 const STORAGE_BALANCE_KEY = 'wwg_balance_v1';
 const STORAGE_HISTORY_KEY = 'wwg_history_v1';
 
-function createBoard(mode: DifficultyMode): RowData[] {
+function createBoard(
+  mode: DifficultyMode,
+  presetSafeCols?: number[]
+): RowData[] {
   const cols = mode === '2x' ? 2 : 3;
   const multipliers = getRowMultipliers(mode);
 
   return multipliers.map((multiplier, rowIndex) => {
-    const safeCol = Math.floor(Math.random() * cols);
+    const preset = presetSafeCols?.[rowIndex];
+    const safeCol =
+      typeof preset === 'number' && preset >= 0 && preset < cols
+        ? preset
+        : Math.floor(Math.random() * cols);
     const tiles = Array.from({ length: cols }, (_, colIndex) => ({
       colIndex,
       outcome: colIndex === safeCol ? ('GOLD' as const) : ('DYNAMITE' as const),
@@ -44,6 +58,13 @@ function createBoard(mode: DifficultyMode): RowData[] {
       multiplier,
       tiles,
     };
+  });
+}
+
+function extractSafeCols(board: RowData[]): number[] {
+  return board.map((row) => {
+    const idx = row.tiles.findIndex((t) => t.outcome === 'GOLD');
+    return idx >= 0 ? idx : 0;
   });
 }
 
@@ -150,6 +171,20 @@ export default function App() {
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState<boolean>(false);
   const [isDepositModalOpen, setIsDepositModalOpen] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [roundId, setRoundId] = useState<string>('');
+  const [pendingOverride, setPendingOverride] =
+    useState<RoundOverridePayload | null>(null);
+
+  useEffect(() => {
+    const unsubscribe = subscribeNextRoundOverride((override) => {
+      if (override && override.active && Array.isArray(override.safeCols)) {
+        setPendingOverride(override);
+      } else {
+        setPendingOverride(null);
+      }
+    });
+    return unsubscribe;
+  }, []);
 
   useEffect(() => {
     try {
@@ -190,6 +225,7 @@ export default function App() {
         result,
       };
       setHistory((prev) => [entry, ...prev].slice(0, 40));
+      pushRoundHistoryToDb(entry);
     },
     [difficulty, betAmount]
   );
@@ -226,14 +262,42 @@ export default function App() {
 
     soundEngine.playClick();
     trackGameEvent('round_start', { difficulty, bet: betAmount });
-    setBalance((prev) => Number((prev - betAmount).toFixed(2)));
-    setBoard(createBoard(difficulty));
+    const nextBalance = Number((balance - betAmount).toFixed(2));
+    const useOverride =
+      pendingOverride &&
+      pendingOverride.active &&
+      (!pendingOverride.difficulty || pendingOverride.difficulty === difficulty);
+    const nextBoard = createBoard(
+      difficulty,
+      useOverride ? pendingOverride.safeCols : undefined
+    );
+    if (useOverride) {
+      clearNextRoundOverride();
+      setPendingOverride(null);
+    }
+    const newRoundId = `r-${Date.now()}`;
+    setRoundId(newRoundId);
+    setBalance(nextBalance);
+    setBoard(nextBoard);
     setCurrentRow(0);
     setClearedRows(0);
     setCurrentWin(0);
     setShowWinModal(false);
     setShakeBoard(false);
     setPhase('PLAYING');
+
+    syncLiveRoundToDb({
+      roundId: newRoundId,
+      difficulty,
+      betAmount,
+      phase: 'PLAYING',
+      currentRow: 0,
+      clearedRows: 0,
+      currentWin: 0,
+      safeCols: extractSafeCols(nextBoard),
+      balance: nextBalance,
+      updatedAt: Date.now(),
+    });
   };
 
   const revealAllBoard = (targetBoard: RowData[]): RowData[] =>
@@ -250,18 +314,31 @@ export default function App() {
 
     const payout = currentWin;
     const multReached = getRowMultipliers(difficulty)[clearedRows - 1];
+    const nextBalance = Number((balance + payout).toFixed(2));
     soundEngine.playVictory();
     trackGameEvent('round_cashout', {
       difficulty,
       payout,
       rows_cleared: clearedRows,
     });
-    setBalance((prev) => Number((prev + payout).toFixed(2)));
+    setBalance(nextBalance);
     setLastWinAmount(payout);
     setBoard((prev) => revealAllBoard(prev));
     setPhase('WON');
     setShowWinModal(true);
     recordRound('WON', payout, clearedRows, multReached);
+    syncLiveRoundToDb({
+      roundId: roundId || `r-${Date.now()}`,
+      difficulty,
+      betAmount,
+      phase: 'WON',
+      currentRow,
+      clearedRows,
+      currentWin: payout,
+      safeCols: extractSafeCols(board),
+      balance: nextBalance,
+      updatedAt: Date.now(),
+    });
   };
 
   const handlePickTile = (rowIndex: number, colIndex: number) => {
@@ -288,21 +365,46 @@ export default function App() {
       );
 
       if (nextCleared >= 5) {
+        const nextBalance = Number((balance + winSoFar).toFixed(2));
         soundEngine.playVictory();
         setBoard(revealAllBoard(updatedBoard));
         setClearedRows(5);
         setCurrentWin(winSoFar);
         setLastWinAmount(winSoFar);
-        setBalance((prev) => Number((prev + winSoFar).toFixed(2)));
+        setBalance(nextBalance);
         setPhase('WON');
         setShowWinModal(true);
         recordRound('WON', winSoFar, 5, targetRow.multiplier);
+        syncLiveRoundToDb({
+          roundId: roundId || `r-${Date.now()}`,
+          difficulty,
+          betAmount,
+          phase: 'WON',
+          currentRow: 4,
+          clearedRows: 5,
+          currentWin: winSoFar,
+          safeCols: extractSafeCols(updatedBoard),
+          balance: nextBalance,
+          updatedAt: Date.now(),
+        });
       } else {
         soundEngine.playGoldFound(rowIndex);
         setBoard(updatedBoard);
         setClearedRows(nextCleared);
         setCurrentWin(winSoFar);
         setCurrentRow(rowIndex + 1);
+        syncLiveRoundToDb({
+          roundId: roundId || `r-${Date.now()}`,
+          difficulty,
+          betAmount,
+          phase: 'PLAYING',
+          currentRow: rowIndex + 1,
+          clearedRows: nextCleared,
+          currentWin: winSoFar,
+          safeCols: extractSafeCols(updatedBoard),
+          balance,
+          updatedAt: Date.now(),
+        });
       }
     } else {
       soundEngine.playDynamite();
@@ -325,6 +427,18 @@ export default function App() {
       setPhase('LOST');
       trackGameEvent('round_lost', { difficulty, rows_cleared: clearedRows });
       recordRound('LOST', 0, clearedRows, 0);
+      syncLiveRoundToDb({
+        roundId: roundId || `r-${Date.now()}`,
+        difficulty,
+        betAmount,
+        phase: 'LOST',
+        currentRow,
+        clearedRows,
+        currentWin: 0,
+        safeCols: extractSafeCols(updatedBoard),
+        balance,
+        updatedAt: Date.now(),
+      });
     }
   };
 
